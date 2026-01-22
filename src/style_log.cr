@@ -1,196 +1,132 @@
 require "colorize"
 
-module StyleLog
-  # Configuration
-  LOG_WINDOW_SIZE = 4
+class StyleLog
+  # A mutex to ensure multiple fibers don't print half-lines over each other
+  @io_mutex = Mutex.new
 
-  module Event
-    record Start, id : String, name : String
-    record Info, message : String          # <--- NEW: Permanent message
-    record Log, id : String, line : String # <--- Updates the rolling window
-    record Done, id : String
-    record Stop
-  end
-
-  alias AnyEvent = Event::Start | Event::Info | Event::Log | Event::Done | Event::Stop
-
-  class Client
-    def initialize(@channel : Channel(AnyEvent))
-    end
-
-    def start(id : String, name : String)
-      @channel.send(Event::Start.new(id, name))
-    end
-
-    # Prints a message that stays in history forever
-    def info(message : String)
-      @channel.send(Event::Info.new(message))
-    end
-
-    # Adds a line to the scrolling window for a specific task
-    def log(id : String, line : String)
-      @channel.send(Event::Log.new(id, line))
-    end
-
-    def done(id : String)
-      @channel.send(Event::Done.new(id))
+  # 1. Top-level logging method (e.g. log.puts "Starting...")
+  def puts(message : String)
+    @io_mutex.synchronize do
+      STDOUT.puts message
     end
   end
 
-  class Renderer
-    class TaskState
-      property name : String
-      property logs : Deque(String) # Efficient Ring Buffer
-      property done : Bool = false
-      property start_time : Time
+  # 2. Start a new task, returning a handle
+  def start(label : String) : TaskHandle
+    TaskHandle.new(label, @io_mutex)
+  end
 
-      def initialize(@name)
-        @start_time = Time.local
-        @logs = Deque(String).new(LOG_WINDOW_SIZE)
+  class TaskHandle
+    getter output : IO
+    getter error : IO
+
+    # Configuration for the "window" of lines to keep
+    MAX_HISTORY = 4
+
+    def initialize(@label : String, @main_mutex : Mutex)
+      @buffer = Deque(String).new(MAX_HISTORY)
+      @lines_printed = 0
+      @active = true
+
+      # Create the pipes: User writes to 'write', we read from 'read'
+      out_read, @output = IO.pipe
+      err_read, @error = IO.pipe
+
+      # Print the initial "Waiting" header
+      @main_mutex.synchronize do
+        STDOUT.puts "  " + "WAIT".colorize(:light_magenta).mode(:bold).to_s + "  #{@label}..."
       end
 
-      def add_log(line : String)
-        # Keep only the last N lines
-        @logs.shift if @logs.size >= LOG_WINDOW_SIZE
-        @logs.push(line)
-      end
+      # Spawn background listeners to handle the streaming IO
+      spawn_listener(out_read, :dark_gray)
+      spawn_listener(err_read, :light_red)
+    end
 
-      def duration_s
-        "%.1fs" % (Time.local - @start_time).total_seconds
+    # Handle success: .done or .done("Message")
+    def done(message : String? = nil)
+      finish_task(:dark_gray, "DONE", message)
+    end
+
+    # Handle failure: .fail or .fail("Reason")
+    def fail(message : String? = nil)
+      finish_task(:red, "FAIL", message)
+    end
+
+    # RENAMED from 'finalize' to 'finish_task' to avoid GC collision
+    private def finish_task(color : Symbol, status : String, message : String?)
+      # Close pipes so the listeners naturally exit
+      @output.close unless @output.closed?
+      @error.close unless @error.closed?
+
+      @main_mutex.synchronize do
+        return unless @active
+        @active = false
+
+        # 1. Erase the transient "scrolling" lines
+        clear_transient_lines
+
+        # 2. Print the final permanent state
+        final_msg = message ? ": #{message}" : ""
+        STDOUT.puts "  " + status.colorize(color).mode(:bold).to_s + "  #{@label}#{final_msg}".colorize(color).to_s
       end
     end
 
-    def initialize(@channel : Channel(AnyEvent), @io : IO = STDOUT)
-      @tasks = Hash(String, TaskState).new
-      @lines_printed = 0 # Keeps track of how tall the dynamic footer currently is
-      @running = true
-    end
-
-    def run
-      @io << "\033[?25l" # Hide cursor
-
-      loop do
-        break unless @running
-
-        select
-        when event = @channel.receive
-          handle(event)
-        when timeout(0.05.seconds)
-          render
-        end
-      end
-
-      clear_footer
-      @io << "\033[?25h" # Restore cursor
-    end
-
-    private def handle(event)
-      case event
-      when Event::Start
-        @tasks[event.id] = TaskState.new(event.name)
-      when Event::Log
-        @tasks[event.id].try &.add_log(event.line)
-      when Event::Done
-        @tasks[event.id].try &.done = true
-      when Event::Info
-        # KEY LOGIC: When a permanent message comes in:
-        # 1. Erase the current dynamic footer
-        # 2. Print the permanent message
-        # 3. Reset the footer state so it redraws fresh below
-        clear_footer
-        @io.puts "=> #{event.message}".colorize.light_green.mode(:bold)
-        render # Immediately redraw footer below the new line
-
-      when Event::Stop
-        @running = false
-      end
-    end
-
-    # Moves cursor up and clears everything mapped to the footer
-    private def clear_footer
-      if @lines_printed > 0
-        @io << "\033[#{@lines_printed}A" # Move up
-        @io << "\033[0J"                 # Clear from cursor to end of screen
-        @lines_printed = 0
-      end
-    end
-
-    private def render
-      # 1. Reset cursor to top of footer
-      if @lines_printed > 0
-        @io << "\033[#{@lines_printed}A"
-      end
-
-      current_lines = 0
-
-      # 2. Render each task
-      @tasks.each do |id, task|
-        # -- The Header Line --
-        @io << "\033[2K" # Clear line
-
-        prefix = "##{id}".colorize.blue
-        name = "[#{task.name}]"
-        timer = task.duration_s.colorize.dark_gray
-
-        if task.done
-          status_icon = "DONE".colorize.dark_gray
-          @io.puts "#{prefix} #{name} #{status_icon} #{timer}"
-        else
-          # Spinner logic
-          spinner_chars = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-          tick_index = (Time.utc.to_unix_ms // 100 % spinner_chars.size).to_i
-          spinner = spinner_chars[tick_index].to_s.colorize.cyan
-
-          @io.puts "#{prefix} #{name} #{spinner} #{timer}"
-        end
-        current_lines += 1
-
-        # -- The Log Window (Minor Prints) --
-        # We allow the logs to be visible until the task is marked Done.
-        # Once done, we collapse the logs to keep the UI clean (Docker style).
-        unless task.done
-          task.logs.each do |log_line|
-            @io << "\033[2K" # Clear line
-            # Indent and dim the logs
-            @io.puts "      #{log_line}".colorize.dark_gray
-            current_lines += 1
+    private def spawn_listener(reader : IO::FileDescriptor, color : Symbol)
+      spawn do
+        begin
+          reader.each_line do |line|
+            update_display(line, color)
           end
+        rescue
+          # Pipe closed or task ended
+        ensure
+          reader.close
         end
       end
-
-      # 3. Handle shrinking footprint
-      # If we used to take up 10 lines, but now only take 5 (because a task finished
-      # and collapsed its logs), we need to clear the leftover lines below.
-      if current_lines < @lines_printed
-        (current_lines...@lines_printed).each do
-          @io.puts "\033[2K" # Print blank lines to overwrite old garbage
-        end
-        # Move cursor back up to the actual bottom of valid content
-        diff = @lines_printed - current_lines
-        @io << "\033[#{diff}A"
-      end
-
-      @lines_printed = current_lines
     end
-  end
 
-  def self.run(io : IO = STDOUT, &)
-    channel = Channel(AnyEvent).new
-    renderer = Renderer.new(channel, io)
-    client = Client.new(channel)
+    private def update_display(line : String, color : Symbol)
+      @main_mutex.synchronize do
+        return unless @active
 
-    # Safety nets (CTRL+C)
-    Signal::INT.trap { io << "\033[?25h"; exit 1 }
+        # Add to history buffer
+        formatted_line = "      #{line}".colorize(color).to_s
+        if @buffer.size >= MAX_HISTORY
+          @buffer.shift
+        end
+        @buffer.push(formatted_line)
 
-    spawn { renderer.run }
+        redraw
+      end
+    end
 
-    begin
-      yield client
-    ensure
-      channel.send(Event::Stop.new)
-      sleep 0.05.seconds
-      io << "\033[?25h" # Restore cursor
-      Signal::INT.reset
+    private def redraw
+      # If we previously printed lines, move cursor up to overwrite them
+      if @lines_printed > 0
+        print "\033[#{@lines_printed}A"
+      end
+
+      # Print current buffer
+      @buffer.each do |buffered_line|
+        print "\033[K" # Clear the line content
+        STDOUT.puts buffered_line
+      end
+
+      @lines_printed = @buffer.size
+    end
+
+    private def clear_transient_lines
+      if @lines_printed > 0
+        # Move up
+        print "\033[#{@lines_printed}A"
+        # Clear each line visually
+        @lines_printed.times do
+          print "\033[K"
+          STDOUT.puts ""
+        end
+        # Move back up to the "start" of the transient area
+        print "\033[#{@lines_printed}A"
+      end
     end
   end
 end
