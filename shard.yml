@@ -1,0 +1,13 @@
+name: stylelog
+version: 0.1.0
+
+authors:
+  - Jason Kridner <jkridner@beagleboard.org>
+
+targets:
+  stylelog:
+    main: src/stylelog.cr
+
+crystal: '>= 1.18.2'
+
+license: MIT
