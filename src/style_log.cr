@@ -140,23 +140,58 @@ module StyleLog
   # ==========================================
   # 4. Public API
   # ==========================================
-  def self.run(&)
+  def self.run(io : IO = STDOUT)
     channel = Channel(AnyEvent).new
-    renderer = Renderer.new(channel)
+    renderer = Renderer.new(channel, io)
     client = Client.new(channel)
 
-    # Spawn renderer in background
+    # 1. Capture Ctrl+C (SIGINT)
+    # If the user cancels the build, we MUST restore the cursor before exiting.
+    Signal::INT.trap do
+      restore_cursor(io)
+      exit 1
+    end
+
+    # 2. Safety net for unhandled exceptions or instant exits
+    at_exit do
+      restore_cursor(io)
+    end
+
     spawn do
+      hide_cursor(io)
       renderer.run
     end
 
     begin
       yield client
+    rescue ex
+      # If the user code crashes, we print the error but ensure cleanup happens below
+      restore_cursor(io)
+      raise ex
     ensure
-      # Ensure renderer stops gracefully
+      # 3. Normal Cleanup
+      # Tell renderer to stop
       channel.send(Event::Stop.new)
-      # Small sleep to allow renderer fiber to process the Stop event and cleanup
+      
+      # Give the renderer fiber a tiny moment to print the final state
       sleep 0.01.seconds
+      
+      # FORCE restore cursor in the main thread.
+      # We do not rely solely on the renderer fiber doing it, 
+      # because the main thread might exit before the fiber processes the message.
+      restore_cursor(io)
+      
+      # Reset Signal trap to default (optional, good manners)
+      Signal::INT.reset
     end
+  end
+
+  # We extract the cursor logic to a helper to reuse it easily
+  private def self.restore_cursor(io : IO = STDOUT)
+    io << "\033[?25h"
+  end
+
+  private def self.hide_cursor(io : IO = STDOUT)
+    io << "\033[?25l"
   end
 end
