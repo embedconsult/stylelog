@@ -1,51 +1,42 @@
 require "./style_log"
 
-puts "Initializing Build Process..."
+puts "Starting Engine..."
 
 StyleLog.run do |log|
-  # We use a WaitGroup or Channel to wait for concurrent fibers
   done = Channel(Nil).new
 
-  # Task 1: Database Migration
+  # 1. A fast noisy task (Simulating compiling)
   spawn do
-    log.start("1", "database")
-    log.update("1", "Check connection")
-    sleep 1.seconds
-    log.update("1", "Migrating schema...")
-    sleep 2.seconds
-    log.done("1")
+    log.start("1", "compiler")
+    log.info("Starting Compilation Phase") # Permanent Message
+
+    1.upto(30) do |i|
+      # This will scroll rapidly, keeping only the last 4 lines visible
+      log.log("1", "Compiling module_#{i}.o")
+      sleep 0.1.seconds
+    end
+
+    log.done("1") # Logs collapse, task turns grey
     done.send(nil)
   end
 
-  # Task 2: Assets Compilation
+  # 2. A slow task (Simulating download)
   spawn do
-    log.start("2", "assets")
-    log.update("2", "npm install")
     sleep 0.5.seconds
+    log.start("2", "downloader")
 
-    # Simulate a stream of logs
-    ["building js", "building css", "minifying", "compressing"].each do |step|
-      log.log("2", step)
+    1.upto(5) do |i|
+      log.log("2", "Downloading chunk #{i}/5 (25MB)")
       sleep 0.8.seconds
     end
 
+    log.info("Download Complete") # Permanent Message
     log.done("2")
     done.send(nil)
   end
 
-  # Task 3: Docker Build
-  spawn do
-    log.start("3", "docker")
-    10.times do |i|
-      log.update("3", "Layer #{i}/10 downloading...")
-      sleep 0.3.seconds
-    end
-    log.done("3")
-    done.send(nil)
-  end
+  # Wait for both
+  2.times { done.receive }
+end
 
-  # Wait for all 3 tasks to finish
-  3.times { done.receive }
-end # StyleLog automatically cleans up here
-
-puts "All tasks finished successfully."
+puts "All operations finished."
